@@ -1,30 +1,33 @@
-"""Daily price (NAV) extraction for a Luxembourg UCITS fund share class, emailed via Gmail.
+"""Daily price (NAV) extraction for a Luxembourg UCITS fund share class.
 
 Primary source is the Financial Times tearsheet the user pointed at
-(``markets.ft.com/data/funds/tearsheet/summary?s=<ISIN>:<CCY>``); Morningstar, Trustnet and
-fondsweb serve as fallbacks. All network I/O lives in activities; parsing helpers are pure.
+(``markets.ft.com/data/funds/tearsheet/summary?s=<ISIN>:<CCY>``); fondsweb, Morningstar and
+Trustnet serve as fallbacks. All network I/O lives in activities; parsing helpers are pure.
+
+Delivery (both work unattended, i.e. from the scheduled 08:00 run, because they read workspace
+secrets bound to the deployment as env vars — the built-in gmail/github_app connectors are
+OAuth2-only and hold user credentials only):
+
+- e-mail via the Gmail REST API, using a Google refresh token stored as workspace secrets
+  (``GMAIL_CLIENT_ID`` / ``GMAIL_CLIENT_SECRET`` / ``GMAIL_REFRESH_TOKEN``);
+- a CSV history row appended to ``prices.csv`` in the GitHub repo via the REST API, using a
+  PAT stored as the ``GITHUB_PAT`` workspace secret.
 """
 
+import base64
+import csv
+import io
 import json
+import os
 import re
 from datetime import timedelta
 
 import pydantic
 
 import mistralai.workflows as workflows
-from mistralai.workflows import Depends
-from mistralai.workflows.plugins.mistralai.connectors import (
-    ConnectorClient,
-    connector,
-    uses_connectors,
-)
 
 with workflows.workflow.unsafe.imports_passed_through():
     import httpx
-
-# auto_auth=False: no credential preflight at execution start, so the price extraction runs even
-# when the deployment has no gmail credential yet; the slot resolves lazily inside the send activity.
-gmail_connector = connector("gmail", auto_auth=False)
 
 DEFAULT_ISIN = "LU1775981274"
 DEFAULT_CURRENCY = "GBP"
@@ -41,10 +44,16 @@ TRUSTNET_URL = (
     "https://www.trustnet.com/factsheets/B/P1FH/invesco-sterling-bond-a-qd-inc-gbp"
 )
 
+GITHUB_API = "https://api.github.com"
+GMAIL_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GMAIL_SEND_URL = "https://gmail.googleapis.com/gmail/v1/users/me/messages/send"
+
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
+
+CSV_HEADER = "date_utc,isin,price,currency,as_of,previous_price,change_pct,source"
 
 _PENCE_CURRENCIES = {"GBX", "P", "PENCE", "PENNY"}
 
@@ -109,6 +118,10 @@ class FundPriceInput(pydantic.BaseModel):
     currency: str = DEFAULT_CURRENCY
     email_to: list[str] = []
     send_email: bool = True
+    record_github: bool = True
+    github_repo: str = "thierrydubernet-max/fund-price-tracker"
+    github_branch: str = "main"
+    prices_path: str = "prices.csv"
 
 
 class FundPrice(pydantic.BaseModel):
@@ -126,6 +139,8 @@ class FundPriceReport(pydantic.BaseModel):
     email_sent: bool = False
     email_message_id: str | None = None
     email_error: str | None = None
+    github_recorded: bool = False
+    github_error: str | None = None
 
 
 def _to_float(value: object) -> float | None:
@@ -279,6 +294,51 @@ def extract_price(
     )
 
 
+def build_rfc822(to: list[str], subject: str, body: str) -> str:
+    """Minimal plain-text RFC 822 message."""
+    return "\r\n".join(
+        [
+            f"To: {', '.join(to)}",
+            f"Subject: {subject}",
+            "MIME-Version: 1.0",
+            'Content-Type: text/plain; charset="UTF-8"',
+            "",
+            body,
+        ]
+    )
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def append_csv_row(existing: str | None, row_date: str, price: FundPrice) -> str:
+    """Append one price row to the CSV history, creating the header when the file is new."""
+    rows: list[list[str]] = []
+    if existing and existing.strip():
+        rows = list(csv.reader(io.StringIO(existing)))
+        if rows and rows[0] and rows[0][0] == "date_utc":
+            rows = rows[1:]
+    out = io.StringIO()
+    writer = csv.writer(out, lineterminator="\n")
+    writer.writerow(CSV_HEADER.split(","))
+    for row in rows:
+        writer.writerow(row)
+    writer.writerow(
+        [
+            row_date,
+            price.isin,
+            f"{price.price:g}",
+            price.currency,
+            price.as_of or "",
+            "" if price.previous_price is None else f"{price.previous_price:g}",
+            "" if price.change_pct is None else f"{price.change_pct:g}",
+            price.source,
+        ]
+    )
+    return out.getvalue()
+
+
 @workflows.activity(
     name="http-get",
     start_to_close_timeout=timedelta(seconds=60),
@@ -342,32 +402,84 @@ async def fetch_trustnet_price(isin: str, currency: str) -> FundPrice | None:
     return extract_price(html, source="trustnet.com", isin=isin, currency_hint=currency)
 
 
-def _extract_message_id(result: object) -> str | None:
-    if isinstance(result, dict):
-        if isinstance(result.get("id"), str):
-            return result["id"]
-        for key in ("result", "data", "message"):
-            nested = result.get(key)
-            if isinstance(nested, dict) and isinstance(nested.get("id"), str):
-                return nested["id"]
-    return None
-
-
 @workflows.activity(
-    name="send-price-email",
+    name="send-price-email-api",
     start_to_close_timeout=timedelta(seconds=60),
     retry_policy_max_attempts=2,
 )
-async def send_price_email(
-    to: list[str],
-    subject: str,
-    body: str,
-    gmail: ConnectorClient = Depends(gmail_connector),
-) -> str | None:
-    result = await gmail.call_tool(
-        tool_name="send_email", arguments={"to": to, "subject": subject, "body": body}
-    )
-    return _extract_message_id(result)
+async def send_price_email_api(to: list[str], subject: str, body: str) -> str | None:
+    """Send the daily price via the Gmail REST API using the workspace-secret refresh token."""
+    client_id = os.environ.get("GMAIL_CLIENT_ID")
+    client_secret = os.environ.get("GMAIL_CLIENT_SECRET")
+    refresh_token = os.environ.get("GMAIL_REFRESH_TOKEN")
+    if not (client_id and client_secret and refresh_token):
+        raise RuntimeError(
+            "GMAIL_CLIENT_ID / GMAIL_CLIENT_SECRET / GMAIL_REFRESH_TOKEN are not bound to the deployment"
+        )
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        token_resp = await client.post(
+            GMAIL_TOKEN_URL,
+            data={
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "refresh_token": refresh_token,
+                "grant_type": "refresh_token",
+            },
+        )
+        token_resp.raise_for_status()
+        access_token = token_resp.json()["access_token"]
+        raw = _b64url(build_rfc822(to, subject, body).encode("utf-8"))
+        send_resp = await client.post(
+            GMAIL_SEND_URL,
+            headers={"Authorization": f"Bearer {access_token}"},
+            json={"raw": raw},
+        )
+        send_resp.raise_for_status()
+        return send_resp.json().get("id")
+
+
+@workflows.activity(
+    name="record-price-github",
+    start_to_close_timeout=timedelta(seconds=60),
+    retry_policy_max_attempts=2,
+)
+async def record_price_github(
+    repo: str, branch: str, path: str, row_date: str, price: FundPrice
+) -> bool:
+    """Append the price to the CSV history file in the GitHub repo via the REST API."""
+    pat = os.environ.get("GITHUB_PAT")
+    if not pat:
+        raise RuntimeError("GITHUB_PAT is not bound to the deployment")
+    headers = {
+        "Authorization": f"Bearer {pat}",
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "fund-price-tracker",
+    }
+    async with httpx.AsyncClient(timeout=30.0, headers=headers) as client:
+        get_resp = await client.get(
+            f"{GITHUB_API}/repos/{repo}/contents/{path}", params={"ref": branch}
+        )
+        existing_text: str | None = None
+        sha: str | None = None
+        if get_resp.status_code == 200:
+            payload = get_resp.json()
+            sha = payload.get("sha")
+            existing_text = base64.b64decode(payload["content"]).decode("utf-8")
+        elif get_resp.status_code != 404:
+            get_resp.raise_for_status()
+        csv_text = append_csv_row(existing_text, row_date, price)
+        body: dict[str, object] = {
+            "message": f"chore: VL {price.isin} = {price.price:g} {price.currency} ({price.as_of or row_date})",
+            "content": base64.b64encode(csv_text.encode("utf-8")).decode("ascii"),
+            "branch": branch,
+        }
+        if sha:
+            body["sha"] = sha
+        put_resp = await client.put(
+            f"{GITHUB_API}/repos/{repo}/contents/{path}", json=body
+        )
+        put_resp.raise_for_status()
+        return True
 
 
 def compose_email(price: FundPrice) -> tuple[str, str]:
@@ -386,6 +498,9 @@ def compose_email(price: FundPrice) -> tuple[str, str]:
             "",
             f"  ISIN        : {price.isin}",
             f"  VL          : {price.price:g} {price.currency}{as_of}",
+            f"  VL précédent: {price.previous_price:g}"
+            if price.previous_price is not None
+            else "  VL précédent: n/a",
             f"  Variation   : {change}",
             f"  Source      : {price.source}",
             "",
@@ -396,7 +511,6 @@ def compose_email(price: FundPrice) -> tuple[str, str]:
 
 
 @workflows.workflow.define(name="fund-daily-price")
-@uses_connectors(gmail_connector)
 class FundDailyPriceWorkflow:
     @workflows.workflow.entrypoint
     async def run(self, input: FundPriceInput) -> FundPriceReport:
@@ -422,10 +536,22 @@ class FundDailyPriceWorkflow:
                 non_retryable=True,
             )
         report = FundPriceReport(price=price)
+        now = workflows.workflow.now().isoformat()
+        if input.record_github:
+            try:
+                report.github_recorded = await record_price_github(
+                    input.github_repo,
+                    input.github_branch,
+                    input.prices_path,
+                    now,
+                    price,
+                )
+            except Exception as exc:
+                report.github_error = f"{type(exc).__name__}: {exc}"
         if input.send_email and input.email_to:
             subject, body = compose_email(price)
             try:
-                report.email_message_id = await send_price_email(
+                report.email_message_id = await send_price_email_api(
                     input.email_to, subject, body
                 )
                 report.email_sent = True
