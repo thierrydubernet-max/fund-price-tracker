@@ -3,3 +3,4 @@ date_utc,isin,price,currency,as_of,previous_price,change_pct,source
 2026-12-01T07:00:03.183152+00:00,LU1775981274,2.44,GBP,Nov 30 2026,2.437,0.14,markets.ft.com
 2026-12-02T07:00:03.288568+00:00,LU1775981274,2.4,GBP,Dec 01 2026,2.436,-1.46,markets.ft.com
 2026-12-03T07:00:03.483577+00:00,LU1775981274,2.4,GBP,Dec 02 2026,2.404,-0.15,markets.ft.com
+2026-12-04T07:00:04.171588+00:00,LU1775981274,2.41,GBP,Dec 03 2026,2.4,0.4,markets.ft.com
