@@ -281,8 +281,8 @@ async def test_workflow_sends_email_via_smtp_app_password(
             assert address == "thierry.dubernet@gmail.com"
             assert password == "abcd efgh ijkl mnop"
 
-        def sendmail(self, sender, recipients, message):
-            sent.append((sender, recipients, message))
+        def send_message(self, message):
+            sent.append(message.as_string())
 
     monkeypatch.setattr(smtplib, "SMTP", FakeSMTP)
     patch_http_send(monkeypatch, _ft_only_send)
@@ -310,10 +310,14 @@ async def test_workflow_sends_email_via_smtp_app_password(
     assert result["email_sent"] is True
     assert result["email_message_id"] == "smtp-sent"
     assert len(sent) == 1
-    sender, recipients, message = sent[0]
-    assert sender == "thierry.dubernet@gmail.com"
-    assert recipients == ["thierry.dubernet@gmail.com"]
-    assert "2.44 GBP" in message
+    import email as email_lib
+
+    parsed = email_lib.message_from_string(sent[0])
+    assert parsed["From"] == "thierry.dubernet@gmail.com"
+    assert parsed["To"] == "thierry.dubernet@gmail.com"
+    assert "VL quotidien" in parsed["Subject"]
+    payload = parsed.get_payload(decode=True).decode("utf-8")
+    assert "2.44 GBP" in payload
 
 
 async def test_workflow_records_price_to_github(monkeypatch, temporal_env) -> None:

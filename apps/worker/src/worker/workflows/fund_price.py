@@ -23,6 +23,8 @@ import os
 import re
 import smtplib
 from datetime import timedelta
+from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
 
 import pydantic
 
@@ -464,11 +466,19 @@ async def send_price_email_api(to: list[str], subject: str, body: str) -> str | 
 def _smtp_send(
     address: str, password: str, to: list[str], subject: str, body: str
 ) -> str:
-    message = build_rfc822(to, subject, body)
+    # EmailMessage encodes non-ASCII headers (RFC 2047) and body (quoted-printable),
+    # so the em dash in the subject and accents in the body survive SMTP's ASCII path.
+    message = EmailMessage()
+    message["From"] = address
+    message["To"] = ", ".join(to)
+    message["Subject"] = subject
+    message["Date"] = formatdate(localtime=True)
+    message["Message-ID"] = make_msgid(domain="fund-price-tracker")
+    message.set_content(body)
     with smtplib.SMTP("smtp.gmail.com", 587, timeout=30) as server:
         server.starttls()
         server.login(address, password)
-        server.sendmail(address, to, message)
+        server.send_message(message)
     return "smtp-sent"
 
 
