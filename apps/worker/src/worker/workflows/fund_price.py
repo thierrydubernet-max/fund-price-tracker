@@ -587,7 +587,7 @@ class FundDailyPriceWorkflow:
                     price,
                 )
             except Exception as exc:
-                report.github_error = f"{type(exc).__name__}: {exc}"
+                report.github_error = _root_cause(exc)
         if input.send_email and input.email_to:
             subject, body = compose_email(price)
             try:
@@ -596,5 +596,13 @@ class FundDailyPriceWorkflow:
                 )
                 report.email_sent = True
             except Exception as exc:
-                report.email_error = f"{type(exc).__name__}: {exc}"
+                report.email_error = _root_cause(exc)
         return report
+
+
+def _root_cause(exc: BaseException) -> str:
+    """Unwrap Temporal's ActivityError so the report shows the real cause."""
+    cause = exc
+    while cause.__cause__ is not None:
+        cause = cause.__cause__
+    return f"{type(cause).__name__}: {cause}"
