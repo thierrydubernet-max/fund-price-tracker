@@ -14,12 +14,14 @@ OAuth2-only and hold user credentials only):
   PAT stored as the ``GITHUB_PAT`` workspace secret.
 """
 
+import asyncio
 import base64
 import csv
 import io
 import json
 import os
 import re
+import smtplib
 from datetime import timedelta
 
 import pydantic
@@ -408,13 +410,27 @@ async def fetch_trustnet_price(isin: str, currency: str) -> FundPrice | None:
     retry_policy_max_attempts=2,
 )
 async def send_price_email_api(to: list[str], subject: str, body: str) -> str | None:
-    """Send the daily price via the Gmail REST API using the workspace-secret refresh token."""
+    """Send the daily price by e-mail.
+
+    Preferred path: SMTP with a Gmail app password (``GMAIL_APP_PASSWORD``), which never
+    expires — unlike OAuth refresh tokens, which Google invalidates after ~7 days while the
+    app stays in "Testing" (unverified) mode.
+
+    Fallback: Gmail REST API with the OAuth refresh token from workspace secrets
+    (``GMAIL_CLIENT_ID`` / ``GMAIL_CLIENT_SECRET`` / ``GMAIL_REFRESH_TOKEN``).
+    """
+    address = os.environ.get("GMAIL_ADDRESS", "thierry.dubernet@gmail.com")
+    app_password = os.environ.get("GMAIL_APP_PASSWORD")
+    if app_password:
+        return await _send_via_smtp(address, app_password, to, subject, body)
+
     client_id = os.environ.get("GMAIL_CLIENT_ID")
     client_secret = os.environ.get("GMAIL_CLIENT_SECRET")
     refresh_token = os.environ.get("GMAIL_REFRESH_TOKEN")
     if not (client_id and client_secret and refresh_token):
         raise RuntimeError(
-            "GMAIL_CLIENT_ID / GMAIL_CLIENT_SECRET / GMAIL_REFRESH_TOKEN are not bound to the deployment"
+            "no e-mail credential bound: set GMAIL_APP_PASSWORD (SMTP, recommended) or "
+            "GMAIL_CLIENT_ID / GMAIL_CLIENT_SECRET / GMAIL_REFRESH_TOKEN (OAuth)"
         )
     async with httpx.AsyncClient(timeout=30.0) as client:
         token_resp = await client.post(
@@ -426,7 +442,11 @@ async def send_price_email_api(to: list[str], subject: str, body: str) -> str | 
                 "grant_type": "refresh_token",
             },
         )
-        token_resp.raise_for_status()
+        if token_resp.status_code != 200:
+            raise RuntimeError(
+                f"google token exchange failed: HTTP {token_resp.status_code} "
+                f"{token_resp.text[:300]}"
+            )
         access_token = token_resp.json()["access_token"]
         raw = _b64url(build_rfc822(to, subject, body).encode("utf-8"))
         send_resp = await client.post(
@@ -434,8 +454,28 @@ async def send_price_email_api(to: list[str], subject: str, body: str) -> str | 
             headers={"Authorization": f"Bearer {access_token}"},
             json={"raw": raw},
         )
-        send_resp.raise_for_status()
+        if send_resp.status_code != 200:
+            raise RuntimeError(
+                f"gmail send failed: HTTP {send_resp.status_code} {send_resp.text[:300]}"
+            )
         return send_resp.json().get("id")
+
+
+def _smtp_send(
+    address: str, password: str, to: list[str], subject: str, body: str
+) -> str:
+    message = build_rfc822(to, subject, body)
+    with smtplib.SMTP("smtp.gmail.com", 587, timeout=30) as server:
+        server.starttls()
+        server.login(address, password)
+        server.sendmail(address, to, message)
+    return "smtp-sent"
+
+
+async def _send_via_smtp(
+    address: str, password: str, to: list[str], subject: str, body: str
+) -> str:
+    return await asyncio.to_thread(_smtp_send, address, password, to, subject, body)
 
 
 @workflows.activity(

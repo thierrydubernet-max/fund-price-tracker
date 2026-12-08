@@ -252,6 +252,70 @@ async def test_workflow_sends_email_via_gmail_api(monkeypatch, temporal_env) -> 
     assert "2.44 GBP" in raw
 
 
+async def test_workflow_sends_email_via_smtp_app_password(
+    monkeypatch, temporal_env
+) -> None:
+    import smtplib
+
+    monkeypatch.setenv("GMAIL_ADDRESS", "thierry.dubernet@gmail.com")
+    monkeypatch.setenv("GMAIL_APP_PASSWORD", "abcd efgh ijkl mnop")
+    monkeypatch.delenv("GMAIL_CLIENT_ID", raising=False)
+    monkeypatch.delenv("GMAIL_CLIENT_SECRET", raising=False)
+    monkeypatch.delenv("GMAIL_REFRESH_TOKEN", raising=False)
+    sent: list[tuple[str, list[str], str]] = []
+
+    class FakeSMTP:
+        def __init__(self, host, port, timeout=None):
+            self.host, self.port = host, port
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def starttls(self):
+            pass
+
+        def login(self, address, password):
+            assert address == "thierry.dubernet@gmail.com"
+            assert password == "abcd efgh ijkl mnop"
+
+        def sendmail(self, sender, recipients, message):
+            sent.append((sender, recipients, message))
+
+    monkeypatch.setattr(smtplib, "SMTP", FakeSMTP)
+    patch_http_send(monkeypatch, _ft_only_send)
+
+    async with create_test_worker(
+        temporal_env,
+        workflows=[FundDailyPriceWorkflow],
+        activities=ACTIVITIES,
+    ):
+        handle = await temporal_env.client.start_workflow(
+            "fund-daily-price",
+            {
+                "isin": "LU1775981274",
+                "currency": "GBP",
+                "email_to": ["thierry.dubernet@gmail.com"],
+                "send_email": True,
+                "record_github": False,
+            },
+            id="test-fund-daily-price-smtp",
+            task_queue="test-task-queue",
+            execution_timeout=timedelta(seconds=30),
+        )
+        result = await asyncio.wait_for(handle.result(), timeout=45)
+
+    assert result["email_sent"] is True
+    assert result["email_message_id"] == "smtp-sent"
+    assert len(sent) == 1
+    sender, recipients, message = sent[0]
+    assert sender == "thierry.dubernet@gmail.com"
+    assert recipients == ["thierry.dubernet@gmail.com"]
+    assert "2.44 GBP" in message
+
+
 async def test_workflow_records_price_to_github(monkeypatch, temporal_env) -> None:
     monkeypatch.setenv("GITHUB_PAT", "pat-123")
     put_payloads: list[dict] = []
